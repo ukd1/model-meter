@@ -54,3 +54,20 @@ func TestLeastBusyRotation(t *testing.T) {
 		t.Fatal("release is not idempotent")
 	}
 }
+
+func TestDirectCandidates(t *testing.T) {
+	r, err := loadRouterConfig(`[{"name":"wild","url":"http://wild"},{"name":"one","url":"http://one","models":["x"]},{"name":"two","url":"http://two","models":["x"]}]`, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []RouteTarget{{"one", "x"}, {"two", "x"}, {"wild", "other"}} {
+		target, release, err := r.reserve(tc.Model, modelGroup{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if target != tc {
+			t.Fatalf("got %v, want %v", target, tc)
+		}
+	}
+}
