@@ -54,6 +54,7 @@ type App struct {
 	settingsErr    error
 	settingsMu     sync.Mutex
 	modelAliases   map[string]string
+	router         *Router
 }
 
 func token() string {
@@ -528,17 +529,18 @@ func (a *App) query(w http.ResponseWriter, q string, args ...any) {
 }
 
 type Meter struct {
-	Input      *int64
-	Output     *int64
-	Cached     *int64
-	Model      string
-	buf        []byte
-	SSE        bool
-	overflow   bool
-	Anthropic  bool
-	rawInput   *int64
-	cacheRead  *int64
-	cacheWrite *int64
+	preserveModel bool
+	Input         *int64
+	Output        *int64
+	Cached        *int64
+	Model         string
+	buf           []byte
+	SSE           bool
+	overflow      bool
+	Anthropic     bool
+	rawInput      *int64
+	cacheRead     *int64
+	cacheWrite    *int64
 }
 
 func (m *Meter) parse(b []byte) { m.parseEnvelope(b, 0) }
@@ -579,7 +581,7 @@ func (m *Meter) parseEnvelope(b []byte, depth int) {
 	if v.Type == "message_start" && len(v.Message) > 0 {
 		m.parseEnvelope(v.Message, depth+1)
 	}
-	if v.Model != "" && len(v.Model) <= 256 {
+	if !m.preserveModel && v.Model != "" && len(v.Model) <= 256 {
 		m.Model = v.Model
 	}
 	if v.Usage == nil {
@@ -757,6 +759,10 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 	source, _, _ := net.SplitHostPort(r.RemoteAddr)
 	// Store only a known route label, never query parameters or arbitrary URL content.
 	path, method := proxyRoute(r.URL.Path)
+	// A catalog identifier can contain an escaped slash within its single segment.
+	if a.router != nil && a.router.configured && strings.HasPrefix(r.URL.EscapedPath(), "/v1/models/") {
+		path, method = proxyRoute(r.URL.EscapedPath())
+	}
 	defer func() {
 		record := requestRecord{keyID: keyID, owner: ownerID, args: []any{start.UTC().Format(time.RFC3339Nano), m.Model, r.Method, path, source, status, time.Since(start).Milliseconds(), m.Input, m.Output, m.Cached, outcome}}
 		select {
@@ -787,9 +793,17 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 		fail(w, status, "request too large")
 		return
 	}
+	backend := Backend{URL: a.upstream, APIKey: a.upstreamKey}
+	if a.router != nil {
+		if a.router.configured && r.Method == "GET" {
+			status, outcome = a.serveModels(w, r, allowedModels)
+			return
+		}
+		backend = a.router.backends[0]
+	}
 	if r.Method == "POST" {
 		// Decode only the routing fields first. The body is re-encoded only when a
-		// model alias or stream_options injection requires it, which keeps the
+		// model rewrite or stream_options injection requires it, which keeps the
 		// common path to a single copy of the request instead of three.
 		//
 		// Keys are matched exactly: decoding into a struct would accept "MODEL",
@@ -808,62 +822,63 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 			fail(w, status, "model not permitted for this key")
 			return
 		}
-		mapped, alias := a.modelAliases[m.Model]
+		requested := m.Model
+		mapped, rewrite := a.modelAliases[requested]
+		var group modelGroup
+		if a.router != nil {
+			group = a.router.groups[requested]
+		}
+		if rewrite && group.picker == nil {
+			m.Model = mapped
+		}
+		routeModel := m.Model
+		if len(m.Model) > 256 {
+			m.Model = ""
+		}
+		if a.router != nil {
+			target, release, err := a.router.reserve(routeModel, group)
+			if err != nil {
+				status, outcome = 400, "rejected"
+				fail(w, status, "model not available")
+				return
+			}
+			defer release()
+			backend = a.router.byName[target.Backend]
+			m.preserveModel = a.router.configured
+			if group.picker != nil {
+				mapped, rewrite = target.Model, true
+			}
+		}
 		var stream bool
 		json.Unmarshal(meta["stream"], &stream)
 		injectUsage := stream && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions")
-		if alias || injectUsage {
-			var obj map[string]json.RawMessage
-			if json.Unmarshal(body, &obj) != nil {
-				status = 400
-				outcome = "rejected"
-				fail(w, status, "JSON object required")
-				return
-			}
-			if alias {
-				obj["model"], _ = json.Marshal(mapped)
-				m.Model = mapped
+		if rewrite || injectUsage {
+			if rewrite {
+				meta["model"], _ = json.Marshal(mapped)
 			}
 			if injectUsage {
 				opts := map[string]any{}
-				json.Unmarshal(obj["stream_options"], &opts)
+				json.Unmarshal(meta["stream_options"], &opts)
 				if opts == nil {
 					opts = map[string]any{}
 				}
 				opts["include_usage"] = true
-				obj["stream_options"], _ = json.Marshal(opts)
+				meta["stream_options"], _ = json.Marshal(opts)
 			}
-			if body, e = json.Marshal(obj); e != nil {
+			if body, e = json.Marshal(meta); e != nil {
 				status = 400
 				outcome = "rejected"
 				fail(w, status, "JSON object required")
 				return
 			}
 		}
-		if len(m.Model) > 256 {
-			m.Model = ""
-		}
 	}
-	req, e := http.NewRequestWithContext(r.Context(), r.Method, a.upstream+r.URL.RequestURI(), bytes.NewReader(body))
+	req, e := http.NewRequestWithContext(r.Context(), r.Method, backend.URL+r.URL.RequestURI(), bytes.NewReader(body))
 	if e != nil {
 		fail(w, 502, "upstream request failed")
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	// Forward only protocol control headers, never arbitrary client headers.
-	for _, header := range []string{"Anthropic-Version", "Anthropic-Beta", "OpenAI-Beta"} {
-		if value := r.Header.Get(header); value != "" {
-			req.Header.Set(header, value)
-		}
-	}
-	if a.upstreamKey != "" {
-		if m.Anthropic || r.Header.Get("X-Api-Key") != "" {
-			req.Header.Set("X-Api-Key", a.upstreamKey)
-		} else {
-			req.Header.Set("Authorization", "Bearer "+a.upstreamKey)
-		}
-	}
+	setUpstreamHeaders(req, r, backend.APIKey)
 	res, e := a.client.Do(req)
 	if e != nil {
 		fail(w, 502, "upstream unavailable")
@@ -903,6 +918,23 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	m.finish()
 }
+func setUpstreamHeaders(req, r *http.Request, apiKey string) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	// Forward only protocol control headers, never arbitrary client headers.
+	for _, header := range []string{"Anthropic-Version", "Anthropic-Beta", "OpenAI-Beta"} {
+		if value := r.Header.Get(header); value != "" {
+			req.Header.Set(header, value)
+		}
+	}
+	if apiKey != "" {
+		if r.URL.Path == "/v1/messages" || r.Header.Get("X-Api-Key") != "" {
+			req.Header.Set("X-Api-Key", apiKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+}
 func main() {
 	dir := env("DATA_DIR", "data")
 	if e := os.MkdirAll(dir, 0700); e != nil {
@@ -927,12 +959,11 @@ func main() {
 	if e = bootstrapAdmin(db); e != nil {
 		log.Fatal(e)
 	}
-	up := strings.TrimRight(env("UPSTREAM_URL", "http://127.0.0.1:8001"), "/")
-	u, e := url.Parse(up)
-	if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		log.Fatal("invalid upstream URL")
+	router, e := loadRouterConfig(os.Getenv("BACKENDS"), os.Getenv("MODEL_GROUPS"), env("UPSTREAM_URL", "http://127.0.0.1:8001"), os.Getenv("UPSTREAM_API_KEY"))
+	if e != nil {
+		log.Fatal(e)
 	}
-	a := &App{db: db, upstream: up, upstreamKey: os.Getenv("UPSTREAM_API_KEY"), client: &http.Client{Timeout: 30 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{
+	a := &App{db: db, router: router, client: &http.Client{Timeout: 30 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,

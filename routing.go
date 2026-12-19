@@ -41,6 +41,10 @@ func (s *leastBusy) Pick(key string, members []RouteTarget, load func(string) in
 	if len(members) == 1 {
 		return members[0], nil
 	}
+	// Wildcard backends accept arbitrary client model names. Bound cursor storage.
+	if len(key) > 256 {
+		key = "\x00" + hash(key)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	start := s.next[key] % len(members)
@@ -51,10 +55,6 @@ func (s *leastBusy) Pick(key string, members []RouteTarget, load func(string) in
 		if n := load(members[i].Backend); n < minimum {
 			best, minimum = i, n
 		}
-	}
-	// Wildcard backends accept arbitrary client model names. Bound cursor storage.
-	if len(key) > 256 {
-		key = "\x00" + hash(key)
 	}
 
 	if _, exists := s.next[key]; !exists && len(s.next) >= 8192 {
