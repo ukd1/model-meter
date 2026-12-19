@@ -40,21 +40,22 @@ var dashboardJS []byte
 var dashboardCSS []byte
 
 type App struct {
-	db             *sql.DB
-	upstream       string
-	upstreamKey    string
-	client         *http.Client
-	records        chan requestRecord
-	loggerWG       sync.WaitGroup
-	dropped        atomic.Uint64
-	live           liveHub
-	allowAnonymous atomic.Bool
-	login          loginLimiter
-	settingsOnce   sync.Once
-	settingsErr    error
-	settingsMu     sync.Mutex
-	modelAliases   map[string]string
-	router         *Router
+	db              *sql.DB
+	upstream        string
+	upstreamKey     string
+	client          *http.Client
+	records         chan requestRecord
+	loggerWG        sync.WaitGroup
+	dropped         atomic.Uint64
+	live            liveHub
+	allowAnonymous  atomic.Bool
+	login           loginLimiter
+	settingsOnce    sync.Once
+	settingsErr     error
+	settingsMu      sync.Mutex
+	modelAliases    map[string]string
+	router          *Router
+	metricsInflight atomic.Int64
 }
 
 func token() string {
@@ -181,6 +182,7 @@ func (a *App) handler() http.Handler {
 		}
 		reply(w, 200, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("/metrics", a.metricsHandler)
 	mux.HandleFunc("/admin/", a.adminAPI)
 	mux.HandleFunc("/auth/", a.sessionAPI)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +197,10 @@ func (a *App) handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			a.metricsInflight.Add(1)
+			defer a.metricsInflight.Add(-1)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
