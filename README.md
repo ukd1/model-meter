@@ -71,6 +71,72 @@ The proxy forwards `anthropic-version`, `anthropic-beta`, and `openai-beta` prot
 
 Streaming is forwarded incrementally. For streaming Chat/legacy Completions, the gateway sets `stream_options.include_usage=true`; other JSON requests are passed through unchanged. Usage extraction handles Chat/Completions and Responses envelopes, plus Anthropic's initial `message_start` and cumulative `message_delta` counters. Anthropic total input is normalized as `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`; cached input displays cache-read tokens. This keeps input totals comparable with OpenAI usage without double-counting stream snapshots. See the [Anthropic streaming protocol](https://platform.claude.com/docs/en/build-with-claude/streaming).
 
+## Multiple backends and model groups
+
+By default Model Meter proxies to one upstream from `UPSTREAM_URL`/`UPSTREAM_API_KEY`. Administrators can configure several upstream servers and route virtual model names across them using environment variables (restart required).
+
+`BACKENDS` is a JSON array; each entry has a unique `name`, a base `url` (`http` or `https` origin with optional path prefix, no embedded credentials, query, or fragment), an optional `api_key`, and an optional `models` list:
+
+```sh
+export BACKENDS='[
+  {"name":"spark","url":"http://127.0.0.1:8001","api_key":"spark-secret","models":["qwen3.8-27b"]},
+  {"name":"ailols","url":"http://10.0.0.12:8001","models":["qwen4-35b","deepseek"]},
+  {"name":"fallback","url":"http://10.0.0.20:8001"}
+]'
+```
+
+- An omitted or empty `models` list makes the backend a wildcard that accepts any model.
+- When `BACKENDS` is set, `UPSTREAM_URL` and `UPSTREAM_API_KEY` are not used as a backend.
+- When `BACKENDS` is unset, the legacy single upstream behaves as a wildcard backend named `default` (existing behavior is unchanged).
+- Each backend's `api_key` replaces the client credential with the same header rule as `UPSTREAM_API_KEY`: Anthropic Messages and `x-api-key` requests use upstream `x-api-key`; other requests use upstream Bearer authentication.
+
+`MODEL_GROUPS` is a JSON object mapping a virtual model name to a routing strategy and its `(backend, model)` members:
+
+```sh
+export MODEL_GROUPS='{
+  "fast": {"strategy":"least_busy","members":[
+    {"backend":"spark","model":"qwen3.8-27b"},
+    {"backend":"ailols","model":"qwen4-35b"}
+  ]}
+}'
+```
+
+- A request whose model is a group name is routed to one member; the forwarded body's `model` is rewritten to that member's model, and request accounting records the client-requested group name.
+- Key `allowed_models` allowlists are checked against the requested name, so a key may be permitted `fast` without naming the member models.
+- Group names take precedence over a same-name `MODEL_ALIASES` entry. `MODEL_ALIASES` still applies to non-group models before backend selection.
+- Direct model requests go to a backend whose `models` list contains the model; if none does, wildcard backends are tried. An unknown model returns `400` (`model not available`) when no backend can serve it.
+- `least_busy` (the default strategy) picks the member whose backend currently has the fewest in-flight requests, breaking ties round-robin per group. In-flight counts are process-local and reserved for the duration of each upstream request (including streaming).
+- Routing strategies are modular: add an implementation of the `RoutingStrategy` interface in `routing.go` and register a factory in `strategyRegistry`.
+
+In multi-backend mode, `GET /v1/models` aggregates group names, configured backend model lists, and discovery results from wildcard backends (each wildcard fetch has a 5-second deadline; unavailable backends are skipped), deduped by model ID and filtered by the key's `allowed_models`. `GET /v1/models/{model}` resolves groups and configured models locally and otherwise probes wildcard backends. With neither `BACKENDS` nor `MODEL_GROUPS` set, `/v1/models` requests are forwarded to the upstream unchanged.
+
+## Prometheus metrics
+
+`GET /metrics` (and `HEAD`) exposes Prometheus text exposition (`text/plain; version=0.0.4`). Access requires either `Authorization: Bearer <METRICS_TOKEN>` when the `METRICS_TOKEN` environment variable is set, or an authenticated administrator dashboard session. Requests carrying a wrong `Authorization` header are rejected without falling back to the session cookie. Missing or invalid credentials return `401`; database failures return `500` with `metrics unavailable`.
+
+Metric families:
+
+- `model_meter_up` (gauge) — `1` when the database is reachable.
+- `model_meter_requests_total{model,path,outcome,status}` (counter) — all-time request counts.
+- `model_meter_tokens_total{model,type}` (counter; `type` is `input`, `output`, or `cached`) — all-time upstream-reported token sums; emitted only when non-zero.
+- `model_meter_request_duration_seconds_sum{model}` / `_count{model}` (summary) — all-time request duration in seconds and count.
+- `model_meter_inflight_requests` (gauge) — current in-flight `/v1/` requests.
+- `model_meter_dropped_records_total` (counter) — accounting records dropped since process start.
+- `model_meter_queued_records` (gauge) — accounting records waiting in the writer queue.
+
+Example scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: model-meter
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/model-meter.token
+    static_configs:
+      - targets: ['model-meter.example.test:8000']
+    metrics_path: /metrics
+```
+
 ## Accounting and privacy
 
 Persisted request fields: key ID, UTC start time, model, method, known endpoint label, direct peer IP, HTTP status, total duration in milliseconds, input/output/cached tokens, and completion/interruption outcome. No request/response bodies, arbitrary headers, authorization values, or query strings are logged. Bodies are inspected transiently in memory to extract model and usage. Model names and administrator/user supplied names are intentional metadata. Client keys are replaced with the optional upstream credential; client headers are not blindly forwarded.
@@ -116,7 +182,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now model-meter
 ```
 
-The installed unit is in `~/.config/systemd/user/model-meter.service`; the repository copy is `deploy/model-meter.service`. Configuration: `LISTEN_ADDR`, `UPSTREAM_URL` (origin without `/v1`), `DATA_DIR`, and optional `UPSTREAM_API_KEY`. Service overrides can be placed in ignored `data/service.env` with mode 0600. Upstream credentials are not managed in the UI: its keys identify callers of this gateway.
+The installed unit is in `~/.config/systemd/user/model-meter.service`; the repository copy is `deploy/model-meter.service`. Configuration: `LISTEN_ADDR`, `DATA_DIR`, `UPSTREAM_URL` (origin without `/v1`) and optional `UPSTREAM_API_KEY` for a single upstream, or `BACKENDS`/`MODEL_GROUPS` for multiple upstreams and virtual model routing, plus optional `METRICS_TOKEN` for `/metrics` scraping. Service overrides can be placed in ignored `data/service.env` with mode 0600. Upstream credentials are not managed in the UI: its keys identify callers of this gateway.
 
 The local deployment uses HTTP, like the existing upstream. Use a trusted network or SSH tunnel (`ssh -L 8000:localhost:8000 <user>@<server>`) for access; terminate TLS before exposing it to an untrusted network. Forwarded IP headers are deliberately not trusted. No external frontend dependencies, fonts, or analytics are loaded.
 
